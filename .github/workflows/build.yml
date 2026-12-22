@@ -1,0 +1,219 @@
+name: Build Icon Pack
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: write
+
+env:
+  APP_NAME: b2otote
+  APP_PACKAGE: b2otote.b2otote
+  SETTINGS_ICON: ic_0005
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Generate Android project
+        run: |
+          python3 - <<'PY'
+          import glob, os, re, zipfile
+          from xml.sax.saxutils import escape, quoteattr
+
+          name = os.environ['APP_NAME']
+          pkg = os.environ['APP_PACKAGE']
+          logo = os.environ['SETTINGS_ICON']
+
+          archive = next((p for p in sorted(glob.glob('*.zip'))
+                          if 'icons.txt' in zipfile.ZipFile(p).namelist()), None)
+          if not archive:
+              raise SystemExit('В корне репозитория нет ZIP с icons.txt')
+
+          main = 'project/app/src/main'
+          png = main + '/res/drawable-nodpi'
+          for p in (png, main + '/res/xml', main + '/res/values', main + '/assets',
+                    main + '/java/' + pkg.replace('.', '/')):
+              os.makedirs(p, exist_ok=True)
+
+          def write(path, text):
+              with open(path, 'w', encoding='utf-8') as f:
+                  f.write(text)
+
+          z = zipfile.ZipFile(archive)
+          icons = []
+          for f in z.namelist():
+              if re.fullmatch(r'[a-z][a-z0-9_]*\.png', f):
+                  with open(png + '/' + f, 'wb') as out:
+                      out.write(z.read(f))
+                  icons.append(f[:-4])
+
+          apps, calendars = [], []
+          for line in z.read('icons.txt').decode('utf-8').splitlines():
+              if not line.strip():
+                  continue
+              comp, title, file = [s.strip() for s in line.split('|')]
+              icon = file[:-4]
+              if icon not in icons:
+                  raise SystemExit('Нет изображения ' + file)
+              if comp.startswith('calendar:'):
+                  missing = [d for d in range(1, 32) if title + str(d) not in icons]
+                  if missing:
+                      raise SystemExit('Нет дней календаря: %s' % missing)
+                  calendars.append((comp[9:], title))
+              elif comp != '-':
+                  full = comp if comp.startswith(':') else 'ComponentInfo{%s}' % comp
+                  apps.append((full, icon))
+          if logo not in icons:
+              raise SystemExit('Нет иконки настроек ' + logo)
+
+          head = '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
+          appfilter = head
+          for c, i in apps:
+              appfilter += '  <item component=%s drawable="%s"/>\n' % (quoteattr(c), i)
+          for c, p in calendars:
+              appfilter += '  <calendar component=%s prefix="%s"/>\n' % (
+                  quoteattr('ComponentInfo{%s}' % c), p)
+          appfilter += '</resources>\n'
+          drawable = head + '  <version>1</version>\n  <category title="All"/>\n'
+          drawable += ''.join('  <item drawable="%s"/>\n' % i for i in icons) + '</resources>\n'
+          for folder in ('/assets/', '/res/xml/'):
+              write(main + folder + 'appfilter.xml', appfilter)
+              write(main + folder + 'drawable.xml', drawable)
+
+          array = ''.join('    <item>%s</item>\n' % i for i in icons)
+          write(main + '/res/values/strings.xml', head +
+                '  <string name="app_name">%s</string>\n' % escape(name) +
+                '  <string-array name="icon_pack">\n' + array +
+                '  </string-array>\n</resources>\n')
+
+          actions = ['org.adw.launcher.THEMES', 'org.adw.launcher.icons.ACTION_PICK_ICON',
+                     'com.gau.go.launcherex.theme', 'com.novalauncher.THEME',
+                     'com.teslacoilsw.launcher.THEME', 'com.anddoes.launcher.THEME',
+                     'ginlemon.smartlauncher.THEMES']
+          categories = ['com.anddoes.launcher.THEME', 'com.teslacoilsw.launcher.THEME',
+                        'com.fede.launcher.THEME_ICONPACK']
+          filters = ''
+          for a in actions:
+              filters += ('      <intent-filter>\n'
+                          '        <action android:name="%s"/>\n'
+                          '        <category android:name="android.intent.category.DEFAULT"/>\n'
+                          '      </intent-filter>\n' % a)
+          for c in categories:
+              filters += ('      <intent-filter>\n'
+                          '        <action android:name="android.intent.action.MAIN"/>\n'
+                          '        <category android:name="%s"/>\n'
+                          '      </intent-filter>\n' % c)
+
+          write(main + '/AndroidManifest.xml',
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n'
+                '  <application android:label="@string/app_name"\n'
+                '      android:icon="@drawable/%s" android:roundIcon="@drawable/%s"\n'
+                '      android:theme="@android:style/Theme.DeviceDefault">\n'
+                '    <activity android:name=".MainActivity" android:exported="true">\n'
+                '      <intent-filter>\n'
+                '        <action android:name="android.intent.action.MAIN"/>\n'
+                '        <category android:name="android.intent.category.LAUNCHER"/>\n'
+                '      </intent-filter>\n' % (logo, logo) + filters +
+                '    </activity>\n  </application>\n</manifest>\n')
+
+          java = '''package %s;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.BaseAdapter;
+          import android.widget.GridView;
+          import android.widget.ImageView;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  final String[] names = getResources().getStringArray(R.array.icon_pack);
+                  final int size = (int) (64 * getResources().getDisplayMetrics().density);
+                  GridView grid = new GridView(this);
+                  grid.setNumColumns(GridView.AUTO_FIT);
+                  grid.setColumnWidth(size);
+                  grid.setVerticalSpacing(size / 6);
+                  grid.setFitsSystemWindows(true);
+                  grid.setAdapter(new BaseAdapter() {
+                      public int getCount() { return names.length; }
+                      public Object getItem(int i) { return names[i]; }
+                      public long getItemId(int i) { return i; }
+                      public View getView(int i, View old, ViewGroup parent) {
+                          ImageView v = old != null ? (ImageView) old : new ImageView(MainActivity.this);
+                          v.setLayoutParams(new GridView.LayoutParams(size, size));
+                          v.setImageResource(getResources().getIdentifier(
+                                  names[i], "drawable", getPackageName()));
+                          return v;
+                      }
+                  });
+                  setContentView(grid);
+              }
+          }
+          ''' % pkg
+          write(main + '/java/' + pkg.replace('.', '/') + '/MainActivity.java', java)
+
+          write('project/settings.gradle', '''pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = 'IconPack'
+          include ':app'
+          ''')
+          write('project/build.gradle',
+                "plugins { id 'com.android.application' version '8.5.2' apply false }\n")
+          write('project/gradle.properties', 'org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8\n')
+          write('project/app/build.gradle', '''plugins { id 'com.android.application' }
+          android {
+              namespace '%s'
+              compileSdk 34
+              defaultConfig {
+                  applicationId '%s'
+                  minSdk 21
+                  targetSdk 34
+                  versionCode %s
+                  versionName '1.0'
+              }
+              buildTypes { debug { crunchPngs false } }
+          }
+          ''' % (pkg, pkg, os.environ.get('GITHUB_RUN_NUMBER', '1')))
+          print('Иконок: %d, приложений: %d' % (len(icons), len(apps)))
+          PY
+
+      - name: Build APK
+        working-directory: project
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Check APK
+        run: |
+          test -f project/app/build/outputs/apk/debug/app-debug.apk
+          cp project/app/build/outputs/apk/debug/app-debug.apk "$APP_NAME.apk"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" "$APP_NAME.apk" \
+            --target "$GITHUB_SHA" \
+            --title "$APP_NAME ${GITHUB_RUN_NUMBER}" \
+            --notes "Icon Pack $APP_NAME ($APP_PACKAGE)"
+          
